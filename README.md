@@ -1,38 +1,47 @@
-# Learn IELTS PoC V3 — Username/password + session + one-time review token
+# Learn IELTS — V4 Multi-user PoC
 
-## Phạm vi
+Fullstack source (Phase 3 Apps Script + Phase 4 GitHub Pages). V4 replaces V3 authentication schema; deploy backend and frontend together. It preserves the existing review token, optimistic locking, atomic review updates, five study modes, topic views and spaced repetition.
 
-Backend Apps Script chỉ đọc/ghi workbook Vocabulary Everyday đã định danh trong Code.gs. Extent và Settings giữ nguyên schema. Người quản trị tự tạo sheet Users trong workbook này bằng hàm setupUsersSheet. Không có API đăng ký công khai, không lưu password thường. Không thay đổi scheduled tasks hoặc tạo file Drive khác. Đây là PoC một bộ tiến độ dùng chung, không phải hệ thống nhiều học viên độc lập.
+## Architecture
 
-## 1. Nâng cấp Apps Script từ V2
+The existing `Vocabulary Everyday` workbook is the admin workbook and authentication registry. Its `Users` tab contains:
 
-1. Mở Vocabulary Everyday > Extensions > Apps Script. Lưu bản source V2 ở máy nếu cần. Thay toàn bộ Code.gs bằng apps-script/Code.gs. Nhấn + > Script, đặt tên Auth, dán apps-script/Auth.gs. Không giữ hàm auth_/dispatch_ cũ ở file khác. appsscript.json vẫn bật Google Sheets API v4, timezone Asia/Bangkok, runtime V8; bật Services > Google Sheets API (Sheets) nếu chưa có.
-2. Sinh server secret bằng `openssl rand -hex 32` trên Mac. Trong Project Settings > Script properties, tạo AUTH_SECRET và dán chuỗi hex. Không đưa secret lên GitHub, không gửi qua chat, không lưu trong Sheet. APP_TOKEN cũ không còn dùng để xác thực V3; có thể xóa sau khi đã chuyển deployment cũ sang V3 và không còn cần rollback. AUTH_SECRET khác password người dùng. Rotate secret sẽ vô hiệu mọi phiên.
-3. Trong Apps Script editor chọn hàm `setupUsersSheet` rồi Run. Chỉ khi chạy hàm này, script mới tạo tab Users (nếu chưa có). Hàm kiểm tra header khi tab đã tồn tại, không ghi đè. Không expose hàm này qua Web App. Kiểm tra Users!A1:G1: User ID, Username, Password Hash, Salt, Iterations, Active, Created At. Sheet không được chia sẻ công khai; chỉ người quản trị đáng tin mới có quyền sửa. Không giấu tab như biện pháp bảo mật vì người có quyền spreadsheet vẫn có thể truy cập.
-4. Tạo user tại máy local trong thư mục giải nén:
-   ```bash
-   node tools/create-user.cjs master
-   ```
-   Script dùng Node crypto để tạo mật khẩu ngẫu nhiên 24 bytes, salt 16 bytes, PBKDF2-HMAC-SHA256 600000 vòng. Lưu password được hiển thị trong password manager của riêng bạn, không paste password vào sheet, source, chat hay email. Copy riêng dòng TSV thứ hai (USR-... đến Created At) vào Users!A2 (hoặc dòng trống tiếp theo), xác minh Username duy nhất, Active là checkbox TRUE. Không chạy lại để tạo trùng username. Để đổi mật khẩu, tạo dòng mới offline với username đó, giữ User ID cũ và thay hash/salt/iterations; để thu hồi tài khoản, đặt Active FALSE. Việc thay hash, salt hoặc Active thu hồi phiên hiện có ở lần xác thực tiếp theo (khi xác thực diễn ra lúc tài khoản còn bị vô hiệu hóa). Không tái sử dụng mật khẩu của Gmail hoặc dịch vụ khác.
-5. Save và Deploy > Manage deployments > Edit > New version > Deploy (hoặc New deployment > Web app). Execute as Me; Who has access Anyone nếu tài khoản cho phép và bạn chấp nhận endpoint mạng công khai. Bảo vệ mọi API dữ liệu bằng session token. Không công khai workbook. Google Sheets scope có thể rộng hơn workbook; mã chỉ truy cập đúng ID cố định. Xóa/archive các deployment V2 cũ còn truy cập được để tránh đường xác thực APP_TOKEN cũ. GET /exec chỉ trả health check, version 3, không trả dữ liệu học tập.
-6. Kiểm tra login đúng/sai trên deployment thật; sau login kiểm tra getTopics/getDailyLearning. Chỉ làm bài review thật khi muốn ghi tiến độ. Các API vẫn có CORS redirect của Apps Script; kiểm thử từ origin GitHub Pages thật trước khi coi production sẵn sàng. Không dùng no-cors hay token trên URL. Không ghi log password/token. Không public Sheets.
+| A | B | C | D | E | F | G | H |
+|---|---|---|---|---|---|---|---|
+| Username | Password | Role | Spreadsheet ID | Spreadsheet URL | Status | Provisioning Key | Password Set |
 
-## 2. Deploy frontend
+Admin row: `admin`, password entered by owner, `ADMIN`, existing workbook ID, existing workbook URL ending `/edit`, `READY`, `ADMIN`, computed YES/NO. Normal users: enter A and B only; the provisioning job populates C:G, and H computes whether B is populated. Use unique usernames matching `[A-Za-z0-9_.-]{1,64}`, case-insensitive. Passwords are exact, case-sensitive text, 1–256 characters. Use a unique strong password that is not used on any other website. Keep registry and all workbooks private. Do not type a formula as a password. Do not share this registry with learners. This is intentionally plaintext password storage per owner preference: anyone who can read the admin workbook or its revisions can see passwords. This is not production authentication.
 
-Đưa CHỈ thư mục docs/ lên GitHub repository, bật Settings > Pages > Deploy from a branch > main > /docs. Không upload apps-script, Users, hoặc thông tin bí mật. Website yêu cầu Apps Script /exec, username và password. Sau login, token chỉ nằm trong bộ nhớ JavaScript, không localStorage, không query string. Reload yêu cầu đăng nhập lại. Nút Đăng xuất thu hồi token trên server nếu request thành công. Nếu không nhận response, token cũ có thể còn hiệu lực đến khi hết hạn hoặc bị thu hồi.
+## Provisioning and Phase 2
 
-## 3. API
+The ChatGPT task **IELTS User Provisioning** runs hourly and reads Users A and C:H only, not the passwords. It claims a new user with a unique Provisioning Key and CREATING status, creates a new blank native workbook, records the workbook ID and canonical URL immediately, installs the same 38-column Extent schema, 12 topic views, formulas and Settings (email disabled, no recipients). It verifies the result before marking READY. It never copies Users, existing admin vocabulary, review history or email recipients. No access permissions are granted to learners; access is via the application. The new workbook title is `Vocabulary Everyday - <username> [<Provisioning Key>]` and must not be renamed independently. Existing user mappings must not be reassigned, duplicated or reused. Admin password must be entered before logging in. Disable access by setting Status to DISABLED; leave the mapping intact. Never clear D:G to retry an ambiguous create; CREATING/ERROR need owner inspection. The task is configured remotely, not included as an Apps Script trigger.
 
-POST JSON dạng text/plain;charset=UTF-8 để tương thích với mô hình CORS cũ, luôn qua HTTPS.
+The existing vocabulary enrichment task can process the admin workbook and verified READY provisioned workbooks separately. Daily Gmail reminder remains admin-only; new workbooks have email disabled. No additional API subscription is required for this source, but Google/ChatGPT limits apply. First actual provisioning run and live integration still require verification; no test user was created in Drive.
 
-- login: `{ "action":"login", "params":{"username":"master","password":"<password>"} }` → `{ok:true,data:{token,expiresAt,user:{id,username}}}`. Không gửi AUTH_SECRET. Các mật khẩu sai/tài khoản không hợp lệ nhận lỗi chung. Giới hạn 10 lần thử hợp lệ về hình thức trong mỗi cửa sổ 5 phút trên toàn script (PoC; người khác có thể làm cạn quota/khóa tạm, không phải rate limiter production).
-- Các action `getVocabulary`, `getWordDetail`, `getTopics`, `getDailyLearning`, `getDashboard`, `addVocabulary`, `beginReview`, `submitReview`, `logout`: gửi `{action,token:"<session-token>",params:{...}}`. Session 2 giờ, có thể bị cache loại sớm; backend kiểm tra lại Users ở mỗi request. Nếu hết hạn hoặc bị thu hồi, đăng nhập lại. Không có static token bypass.
-- beginReview: params `{id,mode}`. Backend tạo Screen Code hết hạn 15 phút, gắn Word ID, mode, expectedReviewCount, snapshot, phiên login đã cấp. Chỉ một mã mới nhất mỗi từ trong PoC dùng chung.
-- submitReview: params `{id,mode,rating,screenCode,expectedReviewCount}`. Kiểm tra session, mã một lần, phiên bản và snapshot dưới ScriptLock. Consume mã trước batch write. Ghi các trường progress cùng lúc; kiểm tra read-back. Nếu mất response, reload trước khi thử lại, không replay mã cũ. Không ghi điểm từ request không có mã hợp lệ.
-- logout: thu hồi session cache. Screen code của session đã logout không sử dụng được bằng session mới. Các phiên khác của cùng user không tự logout; disable account hoặc rotate AUTH_SECRET để thu hồi rộng hơn.
+## Deploy backend
 
-## 4. Test và giới hạn
+1. Open the existing admin Google Sheets → Extensions → Apps Script. Replace the old `Code.gs` and `Auth.gs` with these V4 versions. Remove any obsolete duplicate source files that declare the same functions. Do not run the V3 `setupUsersSheet` or old user generator. The Users tab has already been prepared in the real workbook; do not recreate it.
+2. Enable Google Sheets advanced service `Sheets` v4 in Services, and set timezone Asia/Bangkok. `appsscript.json` contains these settings if you choose to edit the manifest. No APP_TOKEN, AUTH_SECRET or PBKDF2 configuration is needed for V4. The old properties may be removed manually if no other deployment depends on them.
+3. Deploy → New deployment (or Manage deployments → Edit → New version for the existing Web App). Execute as Me, access Anyone, if allowed by the Google account. Authorize spreadsheet access. The OAuth scope is spreadsheets, not technically restricted to one workbook; application code only accesses the fixed registry and workbook selected from it. Do not expose the spreadsheet to public access. **Disable/archive obsolete public V1–V3 deployments** after verifying V4, as those versions should not remain callable.
+4. Copy the Web App URL ending `/exec`. A GET on it returns version 4 and no vocabulary.
+5. Test login and list with a unique PoC account. Never put actual credentials in a repository, log, terminal history or screenshot. A session token lasts up to 2 hours (cache may expire earlier); it is held only in browser memory. Changing the registry password, role, status or mapping revokes the session. Screen Code lasts up to 15 minutes, bound to session, workbook, word, mode and snapshot. A submit consumes the code, checks the version, and writes all fields with a batch to the workbook selected server-side. Browser input cannot override the workbook. The code refuses duplicate mappings and checks the provisioned workbook title before reading vocabulary.
 
-`node --test tests/backend.test.cjs tests/auth.test.cjs` (20 tests đã pass); `python tests/browser_smoke.py` cần Playwright + Chromium (demo pass trên container). PBKDF2 triển khai JavaScript đã đối chiếu với node:crypto ở 600000 vòng, gồm Unicode/mật khẩu dài. Chưa đo hiệu năng V8 Apps Script thực tế; nếu login timeout cần đo và cân nhắc xác thực quản lý (Firebase Auth/Google Identity), không tự giảm độ mạnh băm. Session cache không đảm bảo tồn tại đủ 2 giờ, thiếu cache phải đăng nhập lại. Chưa qua kiểm toán bảo mật độc lập, không nên dùng với người dùng không tin cậy hoặc mật khẩu tái sử dụng. Không có MFA, password reset tự phục vụ, log bảo mật bền vững hoặc rate limiting theo IP. Không tạo tài khoản thật hoặc deploy tự động từ ChatGPT. Không có review history hoặc tiến độ riêng theo user; tất cả account active cùng truy cập chung Extent. Các thao tác trực tiếp trên sheet hoặc job ngoài Apps Script không chịu ScriptLock; vẫn có giới hạn race condition khi editor bên ngoài thay đổi hàng ngay giữa read/write. Nếu cần nhiều học viên độc lập, tách bảng UserWordProgress và ReviewHistory theo User ID + Word ID, chưa nằm trong V3.
+## Deploy frontend
 
-Tham khảo: OWASP Password Storage Cheat Sheet (https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html); Google Apps Script Cache (https://developers.google.com/apps-script/reference/cache/cache).
+1. Edit `docs/config.js`: set `API_ENDPOINT` to your V4 Apps Script `/exec` URL. It is public configuration, not a secret. Leave passwords and session tokens out of source. The login page only requests username/password; learners do not enter an API URL or spreadsheet ID.
+2. Push `docs/` to a GitHub repository and enable GitHub Pages from the chosen branch `/docs`. Open the Pages HTTPS URL. There is no user-facing demo bypass button in V4. The local demo can be invoked by automated browser tests but never accesses or updates real data.
+3. Verify CORS, deployed permissions, successful login, add word, enrichment, review update and double submit. Test both admin and a normal account; each must only see its own word list and dashboard. To test isolation, attempt to override `_bookId` and `spreadsheetId` in a request and verify the data is still from the authenticated user's workbook. Disable the test user when finished.
+
+## Limits and security
+
+Plaintext credentials are insecure if the admin sheet is shared, exported, compromised or logged. Use a dedicated password, HTTPS, private Drive permissions and restrict admin editor access. The service executes with the owner's Sheets privileges, so the server-side mapping and registry integrity are essential. Regular users cannot use the app to edit Users or create new accounts. Global login rate limit is 30 attempts/5 minutes; malicious requests can exhaust it. Session state is cache-backed and can be evicted. LockService coordinates the Apps Script backend only, not direct edits to Google Sheets or Scheduled Tasks. Review history remains aggregated per word. This package has no live deployment yet.
+
+## Local checks
+
+```bash
+node --test tests/backend.test.cjs tests/auth.test.cjs
+# Optional, requires Playwright and Chromium
+python tests/browser_smoke.py
+```
+
+24/24 Node tests passed; mobile demo smoke test passed. These tests use local mocks and do not read/write Google Drive. They do not certify production security, live CORS, Apps Script permissions, or the future provisioning run.
