@@ -337,7 +337,7 @@ async function loadToday() {
     $('todayStats').replaceChildren(stat('Từ mới', d.newWords.length), stat('Cần ôn', d.review.length), stat('Quá hạn', d.review.filter(w => w.status === 'OVERDUE').length));
     $('queue').replaceChildren(...state.queue.map(w => {
         const r = node('div', undefined, 'queue-row');
-        r.append(node('strong', w.word), node('span', w.status + ' · ' + w.level));
+        r.append(node('strong', w.word), node('span', w.status + ' · ' + w.level + ' · CEFR ' + (w.cefrLevel || '—')));
         return r;
     }));
     if (!state.queue.length)
@@ -359,7 +359,7 @@ async function renderCard() {
         'recall', 'spelling', 'usage', 'synonym'
     ].includes(mode);
     $('typed').value = '';
-    $('flashTopic').textContent = w ? w.topics.join(' · ') : 'Hoàn thành';
+    $('flashTopic').textContent = w ? [...w.topics, 'CEFR ' + (w.cefrLevel || 'Chưa phân loại')].join(' · ') : 'Hoàn thành';
     $('prompt').textContent = !w ? 'Hết danh sách hôm nay' : mode === 'recognition' || mode === 'usage' || mode === 'synonym' ? w.word : w.meaning;
     $('hint').textContent = !w ? 'Cập nhật để lấy danh sách còn đến hạn.' : ({
         recognition: `Nhớ nghĩa tiếng Việt. ${w.ipa || ''}`,
@@ -393,7 +393,7 @@ function reveal() {
     if (typed && ['usage', 'synonym'].includes(mode))
         prefix = 'Câu trả lời của bạn: ' + typed + '\n';
     $('solution').textContent = prefix + [
-        `${w.word} ${w.ipa || ''} · ${w.type || ''}`,
+        `${w.word} ${w.ipa || ''} · ${w.type || ''} · CEFR ${w.cefrLevel || '—'}`,
         w.meaning,
         `Cách dùng: ${w.usage || '—'}`,
         `Đồng nghĩa: ${w.synonym || '—'}`,
@@ -452,7 +452,7 @@ async function loadWords() {
         card.style.background = colors[Number((w.level || 'L0').slice(1))] || colors[0];
         const top = node('div', undefined, 'top');
         top.append(node('h3', w.word), node('strong', w.level || 'L0'));
-        card.append(top, node('p', `${w.ipa || ''} · ${w.type || 'Đang chờ AI'}`, 'muted'), node('p', w.meaning || 'Chưa có nghĩa'), node('p', w.usage || ''), node('p', `${w.topics.join(' | ')} · ${w.status}`, 'muted'));
+        card.append(top, node('p', `${w.ipa || ''} · ${w.type || 'Đang chờ AI'} · CEFR ${w.cefrLevel || '—'}`, 'muted'), node('p', w.meaning || 'Chưa có nghĩa'), node('p', w.usage || ''), node('p', `${w.topics.join(' | ')} · ${w.status}`, 'muted'));
         if (w.sourceUrl) {
             const a = node('a', 'Mở dòng gốc');
             a.href = w.sourceUrl;

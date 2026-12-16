@@ -55,6 +55,7 @@ const READY = [
 const INTERVALS = [
     1, 3, 7, 14, 30, 60, 120
 ];
+const CEFR_COL = 40;
 const STUDY_SESSION_COL = 39; // AM, after the 12 topic links
 
 function fail_(code, message) {
@@ -166,8 +167,10 @@ function context_(bookId, expectedTitle) {
     const s = b.getSheetByName('Extent');
     if (!s || s.getMaxColumns() < 38 || b.getId() !== bookId)
         fail_('SCHEMA', 'Extent schema has changed.');
-    const grid = s.getRange(1, 1, s.getMaxRows(), 38);
+    const width = s.getMaxColumns() >= CEFR_COL ? CEFR_COL : 38;
+    const grid = s.getRange(1, 1, s.getMaxRows(), width);
     const v = grid.getValues(), d = grid.getDisplayValues();
+    if (width === CEFR_COL && d[0][39] !== 'CEFR Level') fail_('SCHEMA', 'CEFR header mismatch.');
     if (HEADERS.some((x, i) => d[0][i] !== x) || TOPICS.some((x, i) => d[0][26 + i] !== x + ' Link'))
         fail_('SCHEMA', 'Header mismatch; no changes made.');
     const topicIds = TOPICS.map(t => {
@@ -237,6 +240,7 @@ function rowToWord_(v, d, row, ctx) {
         synonym: str_(v[4]),
         antonym: str_(v[5]),
         ipa: str_(v[6]),
+        cefrLevel: /^(A2|B1|B2|C1|C2)$/.test(str_(v[39])) ? str_(v[39]) : null,
         topics: str_(v[7]).split('|').map(x => x.trim()).filter(Boolean),
         level: 'L' + level_(v[9]),
         status: str_(d[20]),
@@ -474,7 +478,8 @@ function studyHit_(p) {
         .createTextFinder(p.id).matchEntireCell(true).matchCase(true).useRegularExpression(false).findAll();
     if (matches.length !== 1) fail_('WORD_ID', 'Word ID missing or duplicated.');
     const row = matches[0].getRow();
-    const grid = s.getRange(row, 1, 1, 38), v = grid.getValues()[0], d = grid.getDisplayValues()[0];
+    const width = s.getMaxColumns() >= CEFR_COL && str_(s.getRange(1, CEFR_COL).getValue()) === 'CEFR Level' ? CEFR_COL : 38;
+    const grid = s.getRange(row, 1, 1, width), v = grid.getValues()[0], d = grid.getDisplayValues()[0];
     if (str_(v[10]) !== p.id) fail_('CONFLICT', 'Row changed. Reload.');
     return {ctx, v, w: rowToWord_(v,d,row,ctx)};
 }
