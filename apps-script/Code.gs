@@ -55,7 +55,7 @@ const READY = [
 const INTERVALS = [
     1, 3, 7, 14, 30, 60, 120
 ];
-const REVIEW_TTL_SECONDS = 900;
+const STUDY_SESSION_COL = 39; // AM, after the 12 topic links
 
 function fail_(code, message) {
     const e = new Error(message);
@@ -71,7 +71,7 @@ function doGet() {
     return json_({
         ok: true,
         service: 'Learn IELTS',
-        version: 4,
+        version: 5,
         message: 'Sign in with username/password.'
     });
 }
@@ -137,7 +137,7 @@ function dispatch_(body) {
         return { ok: true, data: result };
     };
     return [
-        'logout', 'addVocabulary', 'beginReview', 'submitReview'
+        'logout', 'addVocabulary', 'getDailyLearning', 'beginReview', 'submitReview'
     ].includes(body.action) ? locked_(work) : work();
 }
 
@@ -335,9 +335,37 @@ function selectDaily_(all, lim, today) {
     };
 }
 
+function ensureStudyColumn_(ctx) {
+    const s = ctx.sheet;
+    if (s.getMaxColumns() < STUDY_SESSION_COL)
+        s.insertColumnsAfter(s.getMaxColumns(), STUDY_SESSION_COL - s.getMaxColumns());
+    const cell = s.getRange(1, STUDY_SESSION_COL);
+    const header = str_(cell.getValue());
+    if (header && header !== 'Study Session ID')
+        fail_('SCHEMA', 'AM is occupied; cannot install Study Session ID.');
+    if (!header) {
+        const existing = s.getRange(2, STUDY_SESSION_COL, Math.max(1, s.getMaxRows()-1), 1);
+        if (existing.getValues().some(r => str_(r[0])) || existing.getFormulas().some(r => r[0]))
+            fail_('SCHEMA', 'AM contains data; cannot install Study Session ID.');
+        cell.setValue('Study Session ID');
+        SpreadsheetApp.flush();
+    }
+}
+
+function claimStudy_(ctx, words) {
+    if (!words.length) return [];
+    ensureStudyColumn_(ctx);
+    const sessionId = Utilities.getUuid() + '-' + Utilities.getUuid();
+    const sid = ctx.sheet.getSheetId();
+    batch_(words.map(w => update_(sid, w.row, STUDY_SESSION_COL, [sessionId])), ctx.bookId);
+    return words.map(w => ({ ...w, studySessionId: sessionId }));
+}
+
 function daily_(p) {
     const ctx = context_(p._bookId, p._bookTitle);
-    return selectDaily_(records_(ctx), limits_(ctx.book), today_());
+    const daily = selectDaily_(records_(ctx), limits_(ctx.book), today_());
+    const claimed = claimStudy_(ctx, [...daily.review, ...daily.newWords]);
+    return { ...daily, review: claimed.slice(0, daily.review.length), newWords: claimed.slice(daily.review.length) };
 }
 
 function dashboard_(p) {
@@ -419,72 +447,60 @@ function batch_(requests, bookId) {
     Sheets.Spreadsheets.batchUpdate({ requests }, bookId);
     SpreadsheetApp.flush();
 }
-/** One active challenge per Word ID, for this single-learner PoC. Cache eviction fails closed. */
-
-function reviewKey_(bookId, id) {
-    if (typeof id !== 'string' || !id || id.length > 180)
-        fail_('BAD_REQUEST', 'Invalid Word ID.');
-    return 'review:v4:' + hex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, bookId + '|' + id));
+/** Study claims are durable, scoped to the authenticated workbook, and consumed atomically. */
+function reviewSnapshot_(v) {
+    return JSON.stringify([...v.slice(0, 8), ...v.slice(9, 18), ...v.slice(21, 26)]);
 }
 
-function reviewSnapshot_(v) {
-    return JSON.stringify([
-        ...v.slice(0, 8), ...v.slice(9, 18), ...v.slice(21, 26)
-    ]);
+function studyHit_(p) {
+    if (typeof p.id !== 'string' || !p.id || p.id.length > 180)
+        fail_('BAD_REQUEST', 'Word ID is required.');
+    const b = book_(p._bookId);
+    if (p._bookId !== BOOK_ID && (!p._bookTitle || b.getName() !== p._bookTitle))
+        fail_('SCHEMA', 'Workbook mapping does not match provisioned title.');
+    const s = b.getSheetByName('Extent');
+    if (!s || s.getMaxColumns() < 38 || b.getId() !== p._bookId)
+        fail_('SCHEMA', 'Extent schema has changed.');
+    const ctx = { book: b, bookId: p._bookId, sheet: s };
+    const headers = s.getRange(1, 1, 1, 38).getDisplayValues()[0];
+    if (HEADERS.some((x,i) => headers[i] !== x) || TOPICS.some((x,i) => headers[26+i] !== x+' Link'))
+        fail_('SCHEMA', 'Header mismatch; no changes made.');
+    ctx.topicIds = TOPICS.map(t => {
+        const tab = b.getSheetByName(t);
+        if (!tab) fail_('SCHEMA', 'Topic view missing.');
+        return tab.getSheetId();
+    });
+    const matches = s.getRange(2, 11, Math.max(1,s.getLastRow()-1), 1)
+        .createTextFinder(p.id).matchEntireCell(true).matchCase(true).useRegularExpression(false).findAll();
+    if (matches.length !== 1) fail_('WORD_ID', 'Word ID missing or duplicated.');
+    const row = matches[0].getRow();
+    const grid = s.getRange(row, 1, 1, 38), v = grid.getValues()[0], d = grid.getDisplayValues()[0];
+    if (str_(v[10]) !== p.id) fail_('CONFLICT', 'Row changed. Reload.');
+    return {ctx, v, w: rowToWord_(v,d,row,ctx)};
 }
 
 function beginReview_(p) {
-    if (!MODES.includes(p.mode))
-        fail_('BAD_REQUEST', 'Invalid mode.');
-    const hit = find_(context_(p._bookId, p._bookTitle), p.id), w = hit.w;
-    if (!ready_(w))
-        fail_('NOT_READY', 'Vocabulary is not ready for learning.');
-    if (!nonnegative_(hit.v[13]))
-        fail_('PROGRESS', 'Invalid review count.');
-    const screenCode = Utilities.getUuid() + '-' + Utilities.getUuid();
-    const expiresAt = Date.now() + REVIEW_TTL_SECONDS * 1000;
-    const challenge = {
-        bookId: p._bookId,
-        screenCode,
-        sessionKey: p._sessionKey || null,
-        id: w.id,
-        mode: p.mode,
-        expectedReviewCount: w.reviewCount,
-        snapshot: reviewSnapshot_(hit.v),
-        expiresAt
-    };
-    CacheService.getScriptCache().put(reviewKey_(p._bookId, w.id), JSON.stringify(challenge), REVIEW_TTL_SECONDS);
-    return {
-        word: w, screenCode, expectedReviewCount: w.reviewCount, expiresAt
-    };
+    const {ctx,w} = studyHit_(p);
+    if (!ready_(w)) fail_('NOT_READY', 'Vocabulary is not ready for learning.');
+    return {word: claimStudy_(ctx,[w])[0]};
 }
 
-function verifyScreen_(p, hit) {
-    if (typeof p.screenCode !== 'string' || !p.screenCode || p.screenCode.length > 100)
-        fail_('SCREEN_REQUIRED', 'Open a new review screen.');
-    if (!MODES.includes(p.mode) || !RATINGS.includes(p.rating))
-        fail_('BAD_REQUEST', 'Invalid mode or rating.');
-    const key = reviewKey_(p._bookId, p.id), cache = CacheService.getScriptCache(), raw = cache.get(key);
-    if (!raw)
-        fail_('SCREEN_INVALID', 'Review screen expired or already used. Reload.');
-    let c;
-    try {
-        c = JSON.parse(raw);
-    }
-    catch (e) {
-        fail_('SCREEN_INVALID', 'Review screen unavailable. Reload.');
-    }
-    if (c.expiresAt <= Date.now() || c.screenCode !== p.screenCode || c.id !== p.id || c.bookId !== p._bookId || c.mode !== p.mode || c.sessionKey !== (p._sessionKey || null))
-        fail_('SCREEN_INVALID', 'Review screen expired, replaced or incorrect. Reload.');
-    if (c.expectedReviewCount !== p.expectedReviewCount || hit.w.reviewCount !== c.expectedReviewCount || c.snapshot !== reviewSnapshot_(hit.v))
-        fail_('CONFLICT', 'Word or progress changed. Open a new review screen.');
-    return { cache, key };
+function verifyStudy_(p, hit) {
+    const {ctx,w} = hit;
+    const s = ctx.sheet;
+    const stored = s.getMaxColumns() >= STUDY_SESSION_COL &&
+        str_(s.getRange(1,STUDY_SESSION_COL).getValue()) === 'Study Session ID'
+        ? str_(s.getRange(w.row,STUDY_SESSION_COL).getValue()) : '';
+    if (!stored)
+        fail_('STUDY_COMPLETED', 'Từ [' + w.word + '] đã được học xong ở 1 tab khác.');
+    if (stored !== p.studySessionId)
+        fail_('STUDY_REPLACED', 'Từ [' + w.word + '] đã được khởi tạo học ở 1 tab khác.');
 }
-
 function review_(p) {
     if (!Number.isSafeInteger(p.expectedReviewCount) || p.expectedReviewCount < 0)
         fail_('BAD_REQUEST', 'expectedReviewCount required.');
-    const ctx = context_(p._bookId, p._bookTitle), hit = find_(ctx, p.id), w = hit.w, v = hit.v;
+    const hit = studyHit_(p), {ctx,w,v} = hit;
+    verifyStudy_(p, hit);
     if (!ready_(w))
         fail_('NOT_READY', 'Vocabulary is not ready for learning.');
     if (w.reviewCount !== p.expectedReviewCount)
@@ -499,7 +515,7 @@ function review_(p) {
         fail_('PROGRESS', 'Review state inconsistent.');
     if (w.reviewCount > 0 && (!dateKey_(v[12]) || !RATINGS.includes(str_(v[17]))))
         fail_('PROGRESS', 'Existing review date or rating invalid.');
-    const screen = verifyScreen_(p, hit);
+    if (!MODES.includes(p.mode) || !RATINGS.includes(p.rating)) fail_('BAD_REQUEST', 'Invalid mode or rating.');
     const forms = ctx.sheet.getRange(w.row, 19, 1, 3).getFormulas()[0];
     if (forms.some(x => !x))
         fail_('FORMULA', 'Schedule formulas missing.');
@@ -507,7 +523,7 @@ function review_(p) {
     const current = ctx.sheet.getRange(row, 1, 1, 26).getValues()[0];
     if (str_(current[10]) !== w.id || reviewSnapshot_(current) !== reviewSnapshot_(v))
         fail_('CONFLICT', 'Row changed. Reload.'); // Consume before write: on ambiguous failure the client must reload, never replay.
-    screen.cache.remove(screen.key);
+    verifyStudy_(p, hit);
     batch_([
         update_(sid, row, 10, [t.level]),
         update_(sid, row, 13, [
@@ -518,9 +534,10 @@ function review_(p) {
             t.streak,
             t.rating
         ]),
-        update_(sid, row, 22 + MODES.indexOf(p.mode), [t.levels[p.mode]])
+        update_(sid, row, 22 + MODES.indexOf(p.mode), [t.levels[p.mode]]),
+        { updateCells: { range: { sheetId: sid, startRowIndex: row-1, endRowIndex: row, startColumnIndex: STUDY_SESSION_COL-1, endColumnIndex: STUDY_SESSION_COL }, rows: [{values:[{}]}], fields: 'userEnteredValue' } }
     ], ctx.bookId);
-    const fresh = find_(context_(p._bookId, p._bookTitle), w.id).w;
+    const fresh = studyHit_(p).w;
     if (fresh.reviewCount !== t.reviewCount)
         fail_('VERIFY', 'Write outcome uncertain; reload, do not resubmit blindly.');
     return { word: fresh, expectedIntervalDays: t.interval };

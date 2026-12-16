@@ -45,3 +45,6 @@ python tests/browser_smoke.py
 ```
 
 24/24 Node tests passed; mobile demo smoke test passed. These tests use local mocks and do not read/write Google Drive. They do not certify production security, live CORS, Apps Script permissions, or the future provisioning run.
+
+## V5 study sessions (staged change)
+Deploy V5 backend and frontend together; retire old public deployments. On first study load, backend lazily adds AM (`Study Session ID`) to the authenticated workbook, without moving A:AL. A daily batch replaces claims for selected words only; single-word practice claims one row. Review uses the stored claim plus review count, atomically clears AM and updates progress. UI advances immediately and serializes pending writes, waits before reload/logout, and displays failures without automatic replay. Closing the page can lose unsent reviews; browser warns while pending. Direct spreadsheet editors and external jobs are outside Apps Script locks; they must preserve AM and avoid changing row positions during claims/reviews. Existing provisioning can create 38 columns; V5 adds AM on first study. Do not deploy the frontend against V4. Local V4 test results above do not certify V5.

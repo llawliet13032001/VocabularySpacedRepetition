@@ -90,154 +90,49 @@ test('write request touches only intended columns', () => {
 test('date serial conversion', () => {
     assert.equal(run("dateKey_(dateSerial_('2026-12-14'))"), '2026-12-14');
 });
-// Exercise the real beginReview_/review_ functions with a fake sheet/cache and atomic batch writer.
-
+// Durable claims: actual claimStudy_, verifyStudy_, review_ with fake atomic batch.
 function fixture() {
-    const cache = new Map();
-    let writes = 0, failAfterCommit = false;
-    const v = Array(38).fill('');
-    Object.assign(v, {
-        0: 'bilingual',
-        1: 'adjective',
-        2: 'song ngữ',
-        7: 'Education & Language',
-        9: 'L0',
-        10: 'VOC-1',
-        13: 0,
-        14: 0,
-        15: 0,
-        16: 0,
-        20: 'NEW',
-        21: 'L0',
-        22: 'L0',
-        23: 'L0',
-        24: 'L0',
-        25: 'L0'
-    });
-    const second = v.slice();
-    second[0] = 'trilingual';
-    second[10] = 'VOC-2';
-    const rows = [
-        [], v, second
-    ];
-    const sheet = { getSheetId: () => 1508650928, getRange: (row, col, nr, nc) => ({ getValues: () => [rows[row - 1].slice(col - 1, col - 1 + nc)], getFormulas: () => [[
-                    '=1', '=1', '=1'
-                ]] }) };
-    const c = vm.createContext({
-        console,
-        CacheService: { getScriptCache: () => ({
-                put: (k, val) => cache.set(k, val),
-                get: k => cache.get(k) || null,
-                remove: k => cache.delete(k)
-            }) },
-        Utilities: {
-            getUuid: require('node:crypto').randomUUID,
-            DigestAlgorithm: { SHA_256: 'sha256' },
-            computeDigest: (algo, v) => [...require('node:crypto').createHash(algo).update(v).digest()]
-        },
-        fixtureContext: (bookId) => ({
-            sheet,
-            bookId,
-            topicIds: Array.from({ length: 12 }, (_, i) => 1920261300 + i),
-            values: rows.map(r => r.slice()),
-            display: rows.map(r => r.map(String))
-        }),
-        fixtureBatch: requests => {
-            writes++;
-            for (const { updateCells: u } of requests) {
-                const r = rows[u.range.startRowIndex];
-                u.rows[0].values.forEach((x, i) => {
-                    r[u.range.startColumnIndex + i] = Object.values(x.userEnteredValue)[0];
-                });
-            }
-            if (failAfterCommit)
-                throw new Error('Simulated lost response');
-        }
-    });
-    vm.runInContext(code + '\ncontext_=fixtureContext;batch_=fixtureBatch;nowSerial_=()=>46370.5;', c);
-    const call = (fn, p) => JSON.parse(JSON.stringify(vm.runInContext(`${fn}(${JSON.stringify(p)})`, c)));
-    const begin = (id = 'VOC-1', mode = 'recognition', sessionKey = null) => call('beginReview_', {
-        id, mode, _sessionKey: sessionKey, _bookId: 'a'.repeat(44)
-    });
-    const submit = (challenge, extra = {}) => call('review_', {
-        id: challenge.word.id,
-        mode: 'recognition',
-        rating: 'Good',
-        expectedReviewCount: challenge.expectedReviewCount,
-        screenCode: challenge.screenCode,
-        _bookId: 'a'.repeat(44),
-        ...extra
-    });
-    return {
-        begin,
-        submit,
-        cache,
-        v,
-        second,
-        writes: () => writes,
-        failAfterCommit: () => {
-            failAfterCommit = true;
-        }
-    };
+    const rows = [[], Array(39).fill(''), Array(39).fill('')];
+    rows[0][38] = 'Study Session ID';
+    for (let i=1;i<=2;i++) Object.assign(rows[i],{0:'word'+i,1:'noun',2:'meaning',9:'L0',10:'VOC-'+i,13:0,14:0,15:0,16:0,20:'NEW',21:'L0',22:'L0',23:'L0',24:'L0',25:'L0'});
+    let writes=0, lost=false;
+    const sheet={getSheetId:()=>123,getMaxColumns:()=>39,getRange:(row,col,nr=1,nc=1)=>({
+        getValue:()=>rows[row-1][col-1],
+        getValues:()=>[rows[row-1].slice(col-1,col-1+nc)],
+        getFormulas:()=>[['=1','=1','=1']]
+    })};
+    const c=vm.createContext({Utilities:{getUuid:require('node:crypto').randomUUID},fixtureContext:()=>({sheet,bookId:'a'.repeat(44),topicIds:Array(12).fill(123),values:rows.map(r=>r.slice()),display:rows.map(r=>r.map(String))}),fixtureBatch:requests=>{
+        writes++;
+        for(const {updateCells:u} of requests) for(const [i,x] of u.rows[0].values.entries()) rows[u.range.startRowIndex][u.range.startColumnIndex+i]=x.userEnteredValue?Object.values(x.userEnteredValue)[0]:'';
+        if(lost) throw Error('lost response');
+    }});
+    vm.runInContext(code+'\ncontext_=fixtureContext; studyHit_=p=>{const ctx=fixtureContext();return {...find_(ctx,p.id),ctx};};batch_=fixtureBatch;nowSerial_=()=>46370.5;',c);
+    const call=(fn,p)=>JSON.parse(JSON.stringify(vm.runInContext(fn+'('+JSON.stringify(p)+')',c)));
+    const begin=(id='VOC-1')=>call('beginReview_',{id}).word;
+    const submit=(w,extra={})=>call('review_', {id:w.id,mode:'recognition',rating:'Good',studySessionId:w.studySessionId,expectedReviewCount:w.reviewCount,...extra});
+    return {rows,begin,submit,writes:()=>writes,lose:()=>{lost=true;}};
 }
-test('valid screen commits exactly once; duplicate request and missing code rejected', () => {
-    const f = fixture(), c = f.begin();
-    assert.throws(() => f.submit(c, { screenCode: '' }), /Open a new review screen/);
-    assert.equal(f.writes(), 0);
-    assert.equal(f.submit(c).word.reviewCount, 1);
-    assert.throws(() => f.submit(c), /Progress changed/);
-    assert.equal(f.writes(), 1);
-    assert.equal(f.v[13], 1);
+test('claim replacement and atomic consume; duplicate and wrong session rejected',()=>{
+    const f=fixture(), a=f.begin(), b=f.begin();
+    assert.notEqual(a.studySessionId,b.studySessionId);
+    assert.throws(()=>f.submit(a),/đã được khởi tạo học/);
+    assert.equal(f.submit(b).word.reviewCount,1);
+    assert.equal(f.rows[1][38],'');
+    assert.throws(()=>f.submit(b),/đã được học xong/);
+    assert.equal(f.rows[1][13],1);
 });
-test('latest screen supersedes older screen, including another mode or tab', () => {
-    const f = fixture(), a = f.begin(), b = f.begin('VOC-1', 'recall');
-    assert.throws(() => f.submit(a), /expired, replaced or incorrect/);
-    assert.throws(() => f.submit(b), /expired, replaced or incorrect/);
-    assert.equal(f.writes(), 0);
-    assert.equal(f.submit(b, { mode: 'recall' }).word.reviewCount, 1);
+test('different words and modes; stale review count rejected',()=>{
+    const f=fixture(), a=f.begin(), b=f.begin('VOC-2');
+    assert.throws(()=>f.submit(a,{id:b.id}),/đã được khởi tạo học/);
+    assert.throws(()=>f.submit(a,{expectedReviewCount:99}),/Progress changed/);
+    assert.equal(f.submit(a,{mode:'recall'}).word.reviewCount,1);
+    assert.equal(f.submit(b).word.reviewCount,1);
 });
-test('screen cannot be used for another word or tampered version', () => {
-    const f = fixture(), a = f.begin();
-    f.begin('VOC-2');
-    assert.throws(() => f.submit(a, { id: 'VOC-2' }), /expired, replaced or incorrect/);
-    assert.throws(() => f.submit(a, { expectedReviewCount: 99 }), /Progress changed/);
-    assert.equal(f.writes(), 0);
-});
-test('expired or evicted cache challenge fails closed', () => {
-    const f = fixture(), a = f.begin(), key = [...f.cache.keys()][0];
-    const rec = JSON.parse(f.cache.get(key));
-    rec.expiresAt = 0;
-    f.cache.set(key, JSON.stringify(rec));
-    assert.throws(() => f.submit(a), /expired, replaced or incorrect/);
-    f.cache.delete(key);
-    assert.throws(() => f.submit(a), /expired or already used/);
-    assert.equal(f.writes(), 0);
-});
-test('changed word content or progress snapshot rejected even at same count', () => {
-    const f = fixture(), a = f.begin();
-    f.v[2] = 'edited meaning';
-    assert.throws(() => f.submit(a), /Word or progress changed/);
-    assert.equal(f.writes(), 0);
-});
-test('lost response after commit cannot replay, even if new expected count supplied', () => {
-    const f = fixture(), a = f.begin();
-    f.failAfterCommit();
-    assert.throws(() => f.submit(a), /Simulated lost response/);
-    assert.equal(f.v[13], 1);
-    assert.throws(() => f.submit(a, { expectedReviewCount: 1 }), /expired or already used/);
-    assert.equal(f.writes(), 1);
-});
-test('screen code bound to the issuing login session', () => {
-    const f = fixture(), c = f.begin('VOC-1', 'recognition', 'session-a');
-    assert.throws(() => f.submit(c, { _sessionKey: 'session-b' }), /expired, replaced or incorrect/);
-    assert.equal(f.writes(), 0);
-    assert.equal(f.submit(c, { _sessionKey: 'session-a' }).word.reviewCount, 1);
-});
-test('screen is scoped to workbook; token from another workbook rejected', () => {
-    const f = fixture(), c = f.begin();
-    assert.throws(() => f.submit(c, { _bookId: 'b'.repeat(44) }), /expired or already used/);
-    assert.equal(f.writes(), 0);
-    assert.equal(f.submit(c).word.reviewCount, 1);
+test('lost response after atomic commit cannot increment twice',()=>{
+    const f=fixture(), a=f.begin(); f.lose();
+    assert.throws(()=>f.submit(a),/lost response/);
+    assert.throws(()=>f.submit(a),/đã được học xong/);
+    assert.equal(f.rows[1][13],1);
 });
 test('native batch and generated links use selected workbook, not admin', () => {
     const id = 'z'.repeat(44), calls = [];

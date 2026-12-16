@@ -16,7 +16,11 @@ const state = {
     session: 0,
     completed: 0,
     screen: null,
-    screenEpoch: 0
+    screenEpoch: 0,
+    pending: Promise.resolve(),
+    pendingCount: 0,
+    syncErrors: [],
+    loadEpoch: 0
 };
 const demoTopics = [
     'Education & Language',
@@ -97,7 +101,7 @@ function node(tag, text, cls) {
 }
 
 function note(message) {
-    $('notice').textContent = message || '';
+    $('notice').textContent = [message || '', state.pendingCount ? 'Đang đồng bộ ' + state.pendingCount + ' từ…' : '', ...state.syncErrors].filter(Boolean).join(' | ');
 }
 
 function stat(label, value) {
@@ -162,6 +166,11 @@ async function api(action, params = {}) {
     }
 }
 
+function demoClaim(w) {
+    const studySessionId = crypto.randomUUID ? crypto.randomUUID() : String(Math.random());
+    demoScreens.set(w.id, studySessionId);
+    return {...structuredClone(w), studySessionId};
+}
 function demoApi(action, p) {
     switch (action) {
         case 'getTopics': return demoTopics;
@@ -183,8 +192,8 @@ function demoApi(action, p) {
         }
         case 'getDailyLearning': return {
             date: localDate(),
-            review: demoWords.filter(w => w.status === 'DUE' || w.status === 'OVERDUE'),
-            newWords: demoWords.filter(w => w.status === 'NEW'),
+            review: demoWords.filter(w => w.status === 'DUE' || w.status === 'OVERDUE').map(demoClaim),
+            newWords: demoWords.filter(w => w.status === 'NEW').map(demoClaim),
             limits: {
                 newWords: 10, reviewWords: 20, max: 30
             }
@@ -214,21 +223,12 @@ function demoApi(action, p) {
         }
         case 'beginReview': {
             const w = demoWords.find(w => w.id === p.id);
-            if (!w || !modes.includes(p.mode))
-                throw new Error('Invalid review');
-            const screen = {
-                screenCode: crypto.randomUUID ? crypto.randomUUID() : String(Math.random()),
-                id: w.id,
-                mode: p.mode,
-                expectedReviewCount: w.reviewCount,
-                expiresAt: Date.now() + 900000
-            };
-            demoScreens.set(w.id, screen);
-            return { ...screen, word: structuredClone(w) };
+            if (!w) throw new Error('Invalid review');
+            return {word: demoClaim(w)};
         }
         case 'submitReview': {
             const w = demoWords.find(w => w.id === p.id), c = demoScreens.get(p.id);
-            if (!w || !c || c.expiresAt <= Date.now() || c.screenCode !== p.screenCode || c.mode !== p.mode || c.expectedReviewCount !== p.expectedReviewCount || w.reviewCount !== p.expectedReviewCount)
+            if (!w || !c || c !== p.studySessionId || w.reviewCount !== p.expectedReviewCount)
                 throw new Error('Review screen invalid or conflict');
             demoScreens.delete(p.id);
             w.reviewCount++;
@@ -301,6 +301,7 @@ function invalidateScreen() {
 }
 
 async function view(name) {
+    state.loadEpoch++;
     invalidateScreen();
     state.view = name;
     for (const el of document.querySelectorAll('.view'))
@@ -311,13 +312,24 @@ async function view(name) {
         await loadToday();
     if (name === 'vocabulary')
         await loadWords();
-    if (name === 'dashboard')
+    if (name === 'dashboard') {
+        await state.pending;
         await loadDashboard();
+    }
 }
 
 async function loadToday() {
     invalidateScreen();
+    const epoch = ++state.loadEpoch, session = state.session;
+    state.queue = [];
+    $('prompt').textContent = 'Đang tải danh sách học…';
+    $('skip').hidden = true;
+    await state.pending;
+    if (epoch !== state.loadEpoch || session !== state.session || state.view !== 'today') return;
     const d = await api('getDailyLearning');
+    if (epoch !== state.loadEpoch || session !== state.session || state.view !== 'today') return;
+    if ([...d.review,...d.newWords].some(w => !w.studySessionId))
+        throw new Error('Backend chưa hỗ trợ Study Session ID. Hãy deploy V5.');
     state.queue = [...d.review, ...d.newWords];
     state.index = 0;
     state.completed = 0;
@@ -358,42 +370,17 @@ async function renderCard() {
     })[mode];
     if (!w)
         return;
-    $('hint').textContent = 'Đang xác nhận màn hình học…';
-    try {
-        const c = await api('beginReview', { id: w.id, mode });
-        if (epoch !== state.screenEpoch || session !== state.session || state.view !== 'today' || state.queue[state.index]?.id !== w.id || $('mode').value !== mode)
-            return;
-        if (!c.screenCode || c.word?.id !== w.id || !Number.isSafeInteger(c.expectedReviewCount))
-            throw new Error('Backend chưa cấp mã màn hình hợp lệ.');
-        state.screen = {
-            ...c, id: w.id, mode
-        };
-        w = c.word;
-        state.queue[state.index] = w;
-        $('flashTopic').textContent = w.topics.join(' · ');
-        $('prompt').textContent = [
-            'recognition', 'usage', 'synonym'
-        ].includes(mode) ? w.word : w.meaning;
-        $('hint').textContent = ({
-            recognition: `Nhớ nghĩa tiếng Việt. ${w.ipa || ''}`,
-            recall: 'Tự nhớ từ tiếng Anh.',
-            spelling: 'Nhập chính xác từ hoặc cụm từ tiếng Anh.',
-            usage: 'Tự đặt một câu tiếng Anh.',
-            synonym: 'Nghĩ từ đồng nghĩa phù hợp.'
-        })[mode];
-        $('reveal').hidden = false;
+    if (!w.studySessionId) {
+        note('Màn hình cũ. Hãy tải lại danh sách.');
+        return;
     }
-    catch (e) {
-        if (epoch === state.screenEpoch) {
-            note(e.message + ' Hãy tải lại danh sách.');
-            $('hint').textContent = 'Không xác nhận được màn hình.';
-        }
-    }
+    state.screen = {id:w.id, mode, studySessionId:w.studySessionId, expectedReviewCount:w.reviewCount};
+    $('reveal').hidden = false;
 }
 
 function reveal() {
     const w = state.queue[state.index];
-    if (!w || !state.screen || state.screen.id !== w.id || state.screen.mode !== $('mode').value || state.screen.expiresAt <= Date.now()) {
+    if (!w || !state.screen || state.screen.id !== w.id || state.screen.mode !== $('mode').value) {
         invalidateScreen();
         note('Màn hình hết hạn. Hãy tải lại danh sách.');
         return;
@@ -417,49 +404,36 @@ function reveal() {
     $('reveal').hidden = true;
 }
 
-async function rate(rating) {
-    if (state.busy)
-        return;
-    const w = state.queue[state.index];
-    const screen = state.screen;
-    if (!w || $('rate').hidden || !screen || screen.id !== w.id || screen.mode !== $('mode').value || screen.expiresAt <= Date.now()) {
-        invalidateScreen();
-        return;
-    }
-    state.busy = true;
+function rate(rating) {
+    const w = state.queue[state.index], screen = state.screen;
+    if (!w || $('rate').hidden || !screen || screen.id !== w.id || screen.mode !== $('mode').value) return;
+    const session = state.session;
+    const payload = {id:w.id, mode:screen.mode, rating, expectedReviewCount:screen.expectedReviewCount, studySessionId:screen.studySessionId};
     invalidateScreen();
-    const buttons = [
-        ...document.querySelectorAll('#rate button'),
-        $('skip'),
-        $('mode'),
-        $('refresh'),
-        ...document.querySelectorAll('nav button'),
-        $('disconnect')
-    ];
-    buttons.forEach(b => b.disabled = true);
-    try {
-        const res = await api('submitReview', {
-            id: w.id,
-            mode: screen.mode,
-            rating,
-            expectedReviewCount: screen.expectedReviewCount,
-            screenCode: screen.screenCode
-        });
-        state.completed++;
-        state.index++;
-        note(`Đã ghi nhận ${w.word} · ${res.word.level} · ôn lại ${res.word.nextReview || 'chưa xác định'}.`);
-        renderCard();
-    }
-    catch (e) {
-        note(e.message + ' Hãy cập nhật danh sách trước khi thử lại.');
-        $('rate').hidden = true;
-        $('reveal').hidden = true;
-    }
-    finally {
-        state.busy = false;
-        buttons.forEach(b => b.disabled = false);
-    }
+    state.index++;
+    state.pendingCount++;
+    note('Đã xếp hàng lưu ' + w.word);
+    renderCard();
+    state.pending = state.pending.then(async () => {
+        if (session !== state.session) return;
+        try {
+            const res = await api('submitReview', payload);
+            if (session === state.session) {
+                state.completed++;
+                note('Đã ghi nhận ' + w.word + ' · ' + res.word.level);
+            }
+        } catch(e) {
+            if (session === state.session) state.syncErrors.push('[' + w.word + '] ' + e.message);
+        } finally {
+            if (session === state.session) {
+                state.pendingCount--;
+                $('counter').textContent = `${Math.min(state.index+1,state.queue.length)}/${state.queue.length} · ${state.completed} đã lưu`;
+                note($('notice').textContent.split(' | ')[0]);
+            }
+        }
+    });
 }
+
 
 async function loadWords() {
     const d = await api('getVocabulary', {
@@ -499,20 +473,26 @@ async function loadWords() {
             'NEW', 'DUE', 'OVERDUE', 'SCHEDULED'
         ].includes(w.status) && w.id) {
             const practice = node('button', 'Luyện riêng từ này');
-            practice.addEventListener('click', () => {
+            practice.addEventListener('click', handle(async () => {
+                const epoch = ++state.loadEpoch, session = state.session;
+                await state.pending;
+                if (epoch !== state.loadEpoch || session !== state.session) return;
+                const claimed = await api('beginReview', {id:w.id});
+                if (epoch !== state.loadEpoch || session !== state.session) return;
+                if (!claimed.word?.studySessionId) throw new Error('Backend chưa hỗ trợ V5.');
                 state.view = 'today';
                 for (const el of document.querySelectorAll('.view'))
                     el.hidden = el.id !== 'today';
                 for (const b of document.querySelectorAll('nav button'))
                     b.classList.toggle('active', b.dataset.view === 'today');
-                state.queue = [w];
+                state.queue = [claimed.word];
                 state.index = 0;
                 state.completed = 0;
                 $('day').textContent = 'Luyện riêng · ' + localDate();
                 $('todayStats').replaceChildren(stat('Từ được chọn', 1));
                 $('queue').replaceChildren(node('p', w.word));
                 renderCard();
-            });
+            }));
             card.append(practice);
         }
         return card;
@@ -560,6 +540,9 @@ $('connectForm').addEventListener('submit', handle(async (e) => {
 }));
 $('demo').addEventListener('click', handle(() => connect(true)));
 $('disconnect').addEventListener('click', async () => {
+    invalidateScreen();
+    state.loadEpoch++;
+    await state.pending;
     let revoked = true;
     if (!state.demo && state.token) {
         try {
@@ -575,6 +558,7 @@ $('disconnect').addEventListener('click', async () => {
     state.token = '';
     state.demo = false;
     state.queue = [];
+    state.syncErrors = [];
     $('workspace').hidden = true;
     $('connectPanel').hidden = false;
     $('disconnect').hidden = true;
@@ -623,10 +607,15 @@ $('addForm').addEventListener('submit', handle(async (e) => {
     }
 }));
 // Browser back/forward cache may restore old JS state: never restore a submit capability.
+window.addEventListener('beforeunload', e => {
+    if (state.pendingCount) { e.preventDefault(); e.returnValue = ''; }
+});
 window.addEventListener('pagehide', () => invalidateScreen());
 window.addEventListener('pageshow', e => {
     if (e.persisted) {
         invalidateScreen();
+        state.queue = [];
+        $('skip').hidden = true;
         note('Màn hình cũ đã bị vô hiệu hóa. Hãy tải lại danh sách.');
     }
 });
